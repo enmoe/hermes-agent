@@ -1,0 +1,117 @@
+
+name: Hermes Offline Debian 13
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Hermes release version"
+        required: true
+        default: "v1.1.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Hermes
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ inputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare Debian 13 builder
+        run: |
+          docker build -t hermes-builder:debian13 - <<'EOF'
+          FROM debian:13
+
+          RUN apt-get update && \
+              apt-get install -y --no-install-recommends \
+                ca-certificates \
+                git \
+                curl \
+                python3 \
+                python3-dev \
+                build-essential \
+                pkg-config \
+                libssl-dev \
+                libffi-dev \
+                libatomic1 \
+                xz-utils \
+                unzip \
+                zip \
+                zstd \
+                nodejs \
+                file \
+                cargo \
+                rustc \
+              && rm -rf /var/lib/apt/lists/*
+          EOF
+
+          mkdir -p "$RUNNER_TEMP/hermes-build"
+          df -h
+
+      - name: Build Hermes offline bundle
+        run: |
+          docker run --rm \
+            --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$RUNNER_TEMP/hermes-build:/build" \
+            -w /src \
+            hermes-builder:debian13 \
+            bash -euc '
+              cat /etc/os-release
+              uname -m
+              ldd --version
+              python3 --version
+
+              python3 -S -B scripts/bundles/native_build.py \
+                --source /src \
+                --work /build/work \
+                --cache /build/cache \
+                --out /build/agent-payload \
+                --ref HEAD
+            '
+
+      - name: Test bundle without network
+        run: |
+          docker run --rm \
+            --network none \
+            --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v "$RUNNER_TEMP/hermes-build:/build" \
+            -w /src \
+            hermes-builder:debian13 \
+            bash scripts/smoke-payload.sh /build/agent-payload
+
+      - name: Compress offline bundle
+        run: |
+          tar -czf hermes-debian13-amd64.tar.gz \
+            -C "$RUNNER_TEMP/hermes-build" \
+            agent-payload
+
+          sha256sum hermes-debian13-amd64.tar.gz \
+            > hermes-debian13-amd64.tar.gz.sha256
+
+          ls -lh hermes-debian13-amd64.tar.gz*
+
+      - name: Upload offline bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-${{ inputs.version }}-debian13-amd64
+          path: |
+            hermes-debian13-amd64.tar.gz
+            hermes-debian13-amd64.tar.gz.sha256
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
